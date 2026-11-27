@@ -248,6 +248,8 @@ func newAPIMux() *http.ServeMux {
 	mux.HandleFunc("GET /mal/{mal}/{episode}/cr-url", handleCrURL)
 	mux.HandleFunc("GET /mal/{mal}/{episode}/audio", handleMalAudio)
 	mux.HandleFunc("GET /mal/{mal}/{episode}/qualities", handleMalQualities)
+	mux.HandleFunc("GET /series/{id}/seasons", handleSeriesSeasons)
+	mux.HandleFunc("GET /seasons/{id}/episodes", handleSeasonEpisodes)
 	return mux
 }
 
