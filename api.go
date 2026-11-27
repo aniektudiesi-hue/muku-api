@@ -7,11 +7,12 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 )
 
-// This file exposes the read-only metadata commands (-list-audio and
-// -list-qualities) as a small JSON HTTP API. Nothing here downloads media or
-// requests Widevine licenses.
+// This file exposes the read-only metadata commands (-list-audio, -list-qualities
+// and the -mal/-episode lookup) as a small JSON HTTP API. Nothing here downloads
+// media or requests Widevine licenses.
 
 // episodeIDPattern accepts Crunchyroll content IDs (letters, digits, '-' and '_').
 var episodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -44,6 +45,13 @@ type apiQualitiesResponse struct {
 	EpisodeID string   `json:"episode_id"`
 	Title     string   `json:"title"`
 	Dubs      []apiDub `json:"dubs"`
+}
+
+type apiMalEpisodeResponse struct {
+	MalID     int    `json:"mal_id"`
+	Episode   int    `json:"episode"`
+	WatchURL  string `json:"watch_url"`
+	EpisodeID string `json:"episode_id"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -104,34 +112,30 @@ func fetchDubQualities(guid string) ([]apiVideoQuality, []apiAudioQuality, error
 	return video, audio, nil
 }
 
-func handleEpisodeAudio(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+// episodeAudio returns the dub list for a Crunchyroll episode ID, with an HTTP status.
+func episodeAudio(id string) (int, any) {
 	if !episodeIDPattern.MatchString(id) {
-		writeAPIError(w, http.StatusBadRequest, "invalid episode id")
-		return
+		return http.StatusBadRequest, map[string]string{"error": "invalid episode id"}
 	}
 	info, err := fetchEpisodeInfo(id)
 	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, err.Error())
-		return
+		return http.StatusBadGateway, map[string]string{"error": err.Error()}
 	}
-	writeJSON(w, http.StatusOK, apiAudioResponse{
+	return http.StatusOK, apiAudioResponse{
 		EpisodeID:    id,
 		Title:        info.Title,
 		AudioLocales: listAudioLocales(buildGuidByLocale(info, id)),
-	})
+	}
 }
 
-func handleEpisodeQualities(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+// episodeQualities returns every dub's video and audio qualities for a Crunchyroll episode ID.
+func episodeQualities(id string) (int, any) {
 	if !episodeIDPattern.MatchString(id) {
-		writeAPIError(w, http.StatusBadRequest, "invalid episode id")
-		return
+		return http.StatusBadRequest, map[string]string{"error": "invalid episode id"}
 	}
 	info, err := fetchEpisodeInfo(id)
 	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, err.Error())
-		return
+		return http.StatusBadGateway, map[string]string{"error": err.Error()}
 	}
 
 	guidByLocale := buildGuidByLocale(info, id)
@@ -146,7 +150,91 @@ func handleEpisodeQualities(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.Dubs = append(resp.Dubs, dub)
 	}
+	return http.StatusOK, resp
+}
+
+// malEpisode resolves a MAL anime ID and episode number to a Crunchyroll watch
+// URL through the catalog service, and returns the Crunchyroll episode ID.
+func malEpisode(malID, episode int) (apiMalEpisodeResponse, int, error) {
+	if malID <= 0 || episode <= 0 {
+		return apiMalEpisodeResponse{}, http.StatusBadRequest, fmt.Errorf("mal id and episode must be positive numbers")
+	}
+	resolved, err := resolveCrURL(*catalogURL, malID, episode)
+	if err != nil {
+		return apiMalEpisodeResponse{}, http.StatusBadGateway, err
+	}
+	contentType, contentID := parseUrl(resolved.URL)
+	if contentType != "watch" || !episodeIDPattern.MatchString(contentID) {
+		return apiMalEpisodeResponse{}, http.StatusBadGateway, fmt.Errorf("catalog returned an unusable watch URL")
+	}
+	return apiMalEpisodeResponse{MalID: malID, Episode: episode, WatchURL: resolved.URL, EpisodeID: contentID}, http.StatusOK, nil
+}
+
+// malIDs parses the {mal} and {episode} path values.
+func malIDs(r *http.Request) (int, int, error) {
+	malID, err := strconv.Atoi(r.PathValue("mal"))
+	if err != nil {
+		return 0, 0, fmt.Errorf("mal id must be a number")
+	}
+	episode, err := strconv.Atoi(r.PathValue("episode"))
+	if err != nil {
+		return 0, 0, fmt.Errorf("episode must be a number")
+	}
+	return malID, episode, nil
+}
+
+func handleEpisodeAudio(w http.ResponseWriter, r *http.Request) {
+	status, body := episodeAudio(r.PathValue("id"))
+	writeJSON(w, status, body)
+}
+
+func handleEpisodeQualities(w http.ResponseWriter, r *http.Request) {
+	status, body := episodeQualities(r.PathValue("id"))
+	writeJSON(w, status, body)
+}
+
+func handleCrURL(w http.ResponseWriter, r *http.Request) {
+	malID, episode, err := malIDs(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, status, err := malEpisode(malID, episode)
+	if err != nil {
+		writeAPIError(w, status, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func handleMalAudio(w http.ResponseWriter, r *http.Request) {
+	malID, episode, err := malIDs(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, status, err := malEpisode(malID, episode)
+	if err != nil {
+		writeAPIError(w, status, err.Error())
+		return
+	}
+	status, body := episodeAudio(resp.EpisodeID)
+	writeJSON(w, status, body)
+}
+
+func handleMalQualities(w http.ResponseWriter, r *http.Request) {
+	malID, episode, err := malIDs(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, status, err := malEpisode(malID, episode)
+	if err != nil {
+		writeAPIError(w, status, err.Error())
+		return
+	}
+	status, body := episodeQualities(resp.EpisodeID)
+	writeJSON(w, status, body)
 }
 
 // newAPIMux builds the routes. Only GET is registered; there are no download routes.
@@ -157,6 +245,9 @@ func newAPIMux() *http.ServeMux {
 	})
 	mux.HandleFunc("GET /episodes/{id}/audio", handleEpisodeAudio)
 	mux.HandleFunc("GET /episodes/{id}/qualities", handleEpisodeQualities)
+	mux.HandleFunc("GET /mal/{mal}/{episode}/cr-url", handleCrURL)
+	mux.HandleFunc("GET /mal/{mal}/{episode}/audio", handleMalAudio)
+	mux.HandleFunc("GET /mal/{mal}/{episode}/qualities", handleMalQualities)
 	return mux
 }
 
