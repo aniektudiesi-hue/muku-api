@@ -21,6 +21,13 @@ var (
 	debug         = flag.Bool("debug-manifest", false, "Log raw episode playback JSON and manifest XML")
 	downloadDelay = flag.Duration("download-delay", 0, "Minimum delay between episode downloads, to help avoid Crunchyroll's rate limiting (e.g. \"30s\", \"2m\")")
 	output        = flag.String("output-dir", ".", "Target base path for downloading")
+	malID         = flag.Int("mal", 0, "MyAnimeList ID of the anime. Use with -episode; the Crunchyroll URL is looked up from the catalog and all dubs and qualities are listed")
+	episodeNum    = flag.Int("episode", 0, "Episode number, used with -mal")
+	catalogURL    = flag.String("catalog-url", "https://catalog.animetvplus.site", "Catalog service base URL used by -mal and -episode")
+	serveAddr     = flag.String("serve", "", "Run a read-only metadata JSON API on this address (e.g. 127.0.0.1:8080). Exposes no download routes")
+	listAudio     = flag.Bool("list-audio", false, "List the audio dubs available for an episode URL (/watch/...) and exit without downloading")
+	etpFile       = flag.String("etp-file", "kkk.txt", "Path to a text file containing the etp_rt cookie value; used when -etp-rt is not given")
+	listQualities = flag.Bool("list-qualities", false, "List the video heights and audio bitrates for each dub of an episode URL (/watch/...) and exit without downloading")
 )
 
 // backoff spaces out consecutive episode downloads by *downloadDelay. It is
@@ -121,9 +128,35 @@ func main() {
 	urlsFile := flag.String("file", "", "Path to a text file with one URL per line")
 	flag.Parse()
 
-	if *url == "" && *urlsFile == "" {
+	if *malID != 0 || *episodeNum != 0 {
+		if *malID <= 0 || *episodeNum <= 0 {
+			fmt.Println("-mal and -episode must both be given, as positive numbers.")
+			os.Exit(1)
+		}
+		resolved, err := resolveCrURL(*catalogURL, *malID, *episodeNum)
+		if err != nil {
+			fmt.Printf("Couldn't get the Crunchyroll URL: %s\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("MAL %d episode %d -> %s\n", *malID, *episodeNum, resolved.URL)
+		*url = resolved.URL
+		// With -mal/-episode, always show every dub and quality.
+		*listAudio = true
+		*listQualities = true
+	}
+
+	if *url == "" && *urlsFile == "" && *serveAddr == "" {
 		flag.Usage()
 		os.Exit(1)
+	}
+
+	if *etpRt == "" && *etpFile != "" {
+		value, err := readEtpRtFile(*etpFile)
+		if err != nil {
+			fmt.Printf("Couldn't read the cookie: %s\n", err)
+			os.Exit(1)
+		}
+		*etpRt = value
 	}
 
 	if *etpRt == "" {
@@ -149,6 +182,17 @@ func main() {
 		fmt.Printf("Couldn't log in: %s\n", err)
 		os.Exit(1)
 	}
+
+	if *serveAddr != "" {
+		runAPIServer(*serveAddr)
+		return
+	}
+
+	if *listAudio || *listQualities {
+		runListMode(*url)
+		return
+	}
+
 	backoff = newDownloadBackoff(*downloadDelay)
 
 	if *urlsFile != "" {
